@@ -96,6 +96,8 @@ impl PluginGroup for WorldPlugins {
             .add(crate::wmo_portal::WmoPortalPlugin)
             // From inside a building, the exterior draws only through the flood's portal windows.
             .add(crate::exterior_cull::ExteriorCullPlugin)
+            // The terrain horizon: what nearer chunks hide, read by every exterior visibility owner.
+            .add(crate::horizon::HorizonPlugin)
             // Doodad animation: placed M2s loop their first and global sequences while drawn.
             .add(crate::doodad_anim::DoodadAnimPlugin)
             // Ground clutter: the catalog and per-chunk build; the active streamer scatters.
@@ -159,7 +161,11 @@ impl Plugin for WorldFoundation {
             .init_resource::<crate::view::Viewer>()
             // The dev state, whose defaults are the player's; the debug panel only edits it.
             .init_resource::<crate::dev_state::DebugState>()
-            .add_systems(Last, crate::dev_state::count_still_inputs)
+            .add_systems(
+                Last,
+                crate::dev_state::count_still_inputs
+                    .run_if(crate::dev_state::still_inputs_are_read),
+            )
             // The collider-set stamp cached collision answers are dated by; a removal is stamped in
             // `First`, before any consumer.
             .init_resource::<crate::collision::ColliderEpoch>()

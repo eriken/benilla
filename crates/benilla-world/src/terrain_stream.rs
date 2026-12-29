@@ -29,6 +29,7 @@ use benilla_assets::{m2_url, wmo_url};
 
 mod collider;
 mod furnish;
+mod lod;
 pub mod merge;
 mod queries;
 mod residency;
@@ -40,7 +41,8 @@ use collider::{
     attach_inner_colliders, finish_colliders, impassable_wall_data, terrain_collider_data,
     PendingColliders,
 };
-use furnish::furnish_tile_cells;
+use furnish::{furnish_tile_cells, CELL_SPAN};
+pub use lod::TerrainLod;
 use merge::{flush_static_merge, StaticMerge};
 use spawn::prop_light::WmoDoodadInst;
 use spawn::spawn_loaded_placements;
@@ -141,6 +143,63 @@ impl TerrainStreamer {
         let spawned = self.tiles.values().filter(|t| t.furnished).count();
         (spawned, self.tiles.len())
     }
+
+    /// The furnished tiles' keys and assets, for the horizon's chunk walk: a hill whose cells are
+    /// not all up hides nothing.
+    pub(crate) fn spawned_tiles(&self) -> impl Iterator<Item = ((i32, i32), &Handle<AdtTile>)> {
+        self.tiles
+            .iter()
+            .filter(|(_, t)| t.furnished)
+            .map(|(k, t)| (*k, &t.handle))
+    }
+
+    /// The tiles with any cell up, for the terrain levels: a cell standing beside an unfinished tile
+    /// still meets its edge.
+    fn rooted_tiles(&self) -> impl Iterator<Item = ((i32, i32), &Handle<AdtTile>)> {
+        self.tiles
+            .iter()
+            .filter(|(_, t)| t.entity.is_some())
+            .map(|(k, t)| (*k, &t.handle))
+    }
+
+    /// A resident tile's asset.
+    #[cfg(test)]
+    pub(crate) fn test_handle(&self, key: (i32, i32)) -> Handle<AdtTile> {
+        self.tiles[&key].handle.clone()
+    }
+
+    /// Put a tile in, its root up and its cells all spawned or not, for the horizon's tests.
+    #[cfg(test)]
+    pub(crate) fn put_tile(
+        &mut self,
+        key: (i32, i32),
+        handle: Handle<AdtTile>,
+        root: Entity,
+        furnished: bool,
+    ) {
+        let mut tile = TileState::requested(handle);
+        tile.entity = Some(root);
+        tile.furnished = furnished;
+        self.tiles.insert(key, tile);
+    }
+}
+
+/// A furnished terrain cell: its tile and its index, row·4 + column, among the tile's 4×4 cells.
+#[derive(Component, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct TerrainCell {
+    pub(crate) tile: (i32, i32),
+    pub(crate) cell: u8,
+}
+
+impl TerrainCell {
+    /// The cell that draws a tile's chunk `i`, in MCIN order (row·16 + column).
+    pub(crate) fn of_chunk(tile: (i32, i32), i: usize) -> Self {
+        let cell = (i / 16) / CELL_SPAN * (16 / CELL_SPAN) + (i % 16) / CELL_SPAN;
+        Self {
+            tile,
+            cell: cell as u8,
+        }
+    }
 }
 
 /// One loaded tile and everything it owns.
@@ -219,6 +278,9 @@ impl TileState {
 pub(crate) struct Placements {
     /// By MDDF/MODF uniqueId.
     by_id: HashMap<u32, Placement>,
+    /// The uniqueIds of the WMO placements in [`Self::by_id`], a few among thousands of doodads:
+    /// what the interior sync walks each frame. Kept by `register_wmo` and the release.
+    wmos: bevy::platform::collections::HashSet<u32>,
     /// The material dedup, so submeshes sharing a look share one handle and batch.
     materials: MaterialCache,
     /// Placements awaiting their model plus WMO props awaiting their M2s; at zero the spawner skips
@@ -227,6 +289,9 @@ pub(crate) struct Placements {
     /// The placements not yet latched collidable, which the residency publish looks at each frame
     /// and drops once ready; every register and respawn site adds to it.
     unsettled: bevy::platform::collections::HashSet<u32>,
+    /// Map doodads held unspawned for the ground tile they stand on, by that tile
+    /// ([`Self::hold_for_ground`]); a tile's list leaves once the window requests the tile.
+    awaiting_ground: HashMap<(i32, i32), Vec<u32>>,
 }
 
 impl Placements {
@@ -236,6 +301,65 @@ impl Placements {
             .values()
             .flat_map(|p| p.entities.iter().copied())
             .collect()
+    }
+
+    /// Hold the unspawned map doodad `key` back for `ground`, the tile under its origin: one the
+    /// map authors and the window has not requested. Held, it counts neither as a pending spawn
+    /// nor as unsettled, and the load counts it as up: there is nothing to wait for yet.
+    ///
+    /// Deviation: a map doodad waits unspawned for the ground tile under its origin, because the
+    /// reference takes a doodad's ground shade once, as its model lands (`0x698c50` → `0x69b350`),
+    /// reads ground whose chunk is not built as lit (`0x69b42d`), and makes the def when the first
+    /// chunk that references it is built (`0x6b00f0` → `0x694bc0`; a later reference returns the
+    /// def as it is, `0x694c16`). So the original lights a doodad over a chunk border by the side
+    /// it is approached from, and benilla, which registers whole tiles, did the same at tile
+    /// seams: a tree over the seam spawned lit on shaded ground when walked up to from the
+    /// listing tile's side, and shaded from the other. Waiting, the authored shade holds from
+    /// every approach. The ground is past the window and so past the far clip, so no doodad in
+    /// view is ever held.
+    fn hold_for_ground(&mut self, key: u32, ground: (i32, i32)) -> bool {
+        let Some(p) = self.by_id.get_mut(&key) else {
+            return false;
+        };
+        if p.spawned || p.awaits_ground.is_some() || !matches!(p.model, ModelHandle::M2(_)) {
+            return false;
+        }
+        p.awaits_ground = Some(ground);
+        self.pending_spawns -= 1;
+        self.unsettled.remove(&key);
+        self.awaiting_ground.entry(ground).or_default().push(key);
+        true
+    }
+
+    /// Queue every doodad held for a tile `requested` names: from there the spawner waits on the
+    /// tile's read as on any other, and a failed read still shades lit. How many it queued.
+    fn wake_for_ground(&mut self, requested: impl Fn(&(i32, i32)) -> bool) -> u32 {
+        let mut woken = 0;
+        let Self {
+            by_id,
+            awaiting_ground,
+            pending_spawns,
+            unsettled,
+            ..
+        } = self;
+        awaiting_ground.retain(|ground, keys| {
+            let held = |p: &Placement| p.awaits_ground == Some(*ground);
+            if !requested(ground) {
+                // A released placement's key leaves with the next look.
+                keys.retain(|key| by_id.get(key).is_some_and(held));
+                return !keys.is_empty();
+            }
+            for key in keys.drain(..) {
+                if let Some(p) = by_id.get_mut(&key).filter(|p| held(p)) {
+                    p.awaits_ground = None;
+                    *pending_spawns += 1;
+                    unsettled.insert(key);
+                    woken += 1;
+                }
+            }
+            false
+        });
+        woken
     }
 }
 
@@ -268,6 +392,8 @@ struct Placement {
     chunks: Vec<(i32, i32)>,
     /// How many of [`Self::entities`] the root's own spawn made; the props' and their welds follow.
     root_entities: usize,
+    /// The ground tile an unspawned map doodad is held for ([`Placements::hold_for_ground`]).
+    awaits_ground: Option<(i32, i32)>,
 }
 
 /// How much of the world wanted around the view focus is there, read by the loading bar and by
@@ -520,6 +646,7 @@ impl Plugin for TerrainPlugin {
         app.init_resource::<ViewFocus>()
             .init_resource::<WorldLoadProgress>()
             .init_resource::<TerrainStreamer>()
+            .init_resource::<TerrainLod>()
             .init_resource::<TerrainResidency>()
             .init_resource::<StreamActivity>()
             .init_resource::<Placements>()
@@ -541,6 +668,8 @@ impl Plugin for TerrainPlugin {
                     spawn_streamed_tiles,
                     attach_inner_colliders,
                     furnish_tile_cells,
+                    // By this frame's view, as the reference's chunk pass.
+                    lod::update_terrain_lod.after(crate::view::CameraPoseSet),
                     spawn_loaded_placements,
                     flush_hull_welds,
                     flush_static_merge,
@@ -591,6 +720,7 @@ impl Plugin for TerrainPlugin {
                 Update,
                 rescatter_clutter
                     .in_set(WorldStage::Stream)
+                    .after(lod::update_terrain_lod)
                     .before(publish_terrain_residency),
             )
             .add_systems(
@@ -1000,6 +1130,8 @@ fn spawn_streamed_tiles(
         .collect();
     landed.sort_unstable();
     let tile_deadline = Instant::now() + SPAWN_BUDGET;
+    // The doodads a tile lists that stand on another tile, with that tile.
+    let mut off_tile: Vec<(u32, (i32, i32))> = Vec::new();
     for (outer, _, (tx, ty)) in landed {
         // Past the budget the outer ring waits a frame; the `entity` guard makes this re-entrant.
         if outer && Instant::now() >= tile_deadline {
@@ -1056,6 +1188,10 @@ fn spawn_streamed_tiles(
         // since a doodad's origin may lie on another tile.
         for d in &adt.doodads {
             register_doodad(placements, &asset_server, d, (tx, ty));
+            let ground = ground_tile(d.position);
+            if ground != (tx, ty) {
+                off_tile.push((d.unique_id, ground));
+            }
             tile.placements.push(d.unique_id);
         }
         for w in &adt.wmos {
@@ -1088,6 +1224,21 @@ fn spawn_streamed_tiles(
             );
             tile.clutter = clutter_ents;
         }
+    }
+
+    // A doodad standing on a tile the map authors but the window has not requested waits for it,
+    // and one whose tile is requested by now is queued.
+    let mut held = 0u32;
+    for (key, ground) in off_tile {
+        if !state.tiles.contains_key(&ground)
+            && wdt_index.is_some_and(|w| w.has_tile(ground.0 as u32, ground.1 as u32))
+        {
+            held += u32::from(placements.hold_for_ground(key, ground));
+        }
+    }
+    let woken = placements.wake_for_ground(|ground| state.tiles.contains_key(ground));
+    if held + woken > 0 {
+        debug!("ground hold: {held} doodad(s) held for an unrequested tile, {woken} queued");
     }
 
     // Publish residency; the pacing edge is read and advanced once per frame.
@@ -1149,7 +1300,9 @@ fn spawn_streamed_tiles(
                         Some(t) if tile_done(t, &asset_server) => {
                             for uid in &t.placements {
                                 if let Some(pl) = placements.by_id.get(uid) {
-                                    let up = pl.spawned && pl.doodads.iter().all(|d| d.spawned);
+                                    // A doodad held for ground past the window is not awaited.
+                                    let up = pl.awaits_ground.is_some()
+                                        || (pl.spawned && pl.doodads.iter().all(|d| d.spawned));
                                     p.total += 1;
                                     p.ready += usize::from(up);
                                     near_pending += usize::from(!up);
@@ -1235,6 +1388,12 @@ fn link_chunk_doodads(placements: &mut Placements, chunks: &[benilla_formats::Ch
     }
 }
 
+/// The tile a doodad's origin stands on, as [`queries::doodad_ground_shade`] looks it up.
+fn ground_tile(wow: [f32; 3]) -> (i32, i32) {
+    let (tx, ty) = benilla_formats::world_to_tile(wow[0], wow[1]);
+    (tx as i32, ty as i32)
+}
+
 /// Register one M2 doodad placement, or bump its refcount if already known.
 fn register_doodad(
     placements: &mut Placements,
@@ -1267,6 +1426,7 @@ fn register_doodad(
             map_box: None,
             chunks: Vec::new(),
             root_entities: 0,
+            awaits_ground: None,
         },
     );
     placements.pending_spawns += 1;
@@ -1300,10 +1460,12 @@ fn register_wmo(placements: &mut Placements, asset_server: &AssetServer, w: &Wmo
             map_box: Some(w.bounds),
             chunks: Vec::new(),
             root_entities: 0,
+            awaits_ground: None,
         },
     );
     placements.pending_spawns += 1;
     placements.unsettled.insert(w.unique_id);
+    placements.wmos.insert(w.unique_id);
 }
 
 /// Drop every streamed tile and the placements they reference, on a cross-map teleport or on
@@ -1332,6 +1494,7 @@ fn drop_streamed_world(
     }
     state.one_object = false;
     placements.materials.clear();
+    placements.awaiting_ground.clear();
     // Cleared here, not by the flush's dead-key discard: tile keys repeat across maps, and the
     // new map's tiles are inserted this same frame. The same holds for the merge accumulators,
     // the census tallies and the retained cells.
@@ -1460,17 +1623,22 @@ fn rescatter_clutter(
 }
 
 /// Mirror the spawned WMO placements into [`WmoResidency`] each frame, so the interior classifier
-/// re-tests when a building streams in or out; rebuilt whole, as few WMOs are resident.
+/// re-tests when a building streams in or out; rebuilt whole, as few WMOs are resident. It walks
+/// [`Placements::wmos`], not the whole registry, which is doodads but for a few dozen.
 fn sync_interior_volumes(placements: Res<Placements>, mut vols: ResMut<WmoResidency>) {
-    vols.update(
-        placements
-            .by_id
-            .values()
-            .filter_map(|p| match (&p.model, p.spawned) {
-                (ModelHandle::Wmo(h), true) => Some(h.id()),
-                _ => None,
-            }),
-    );
+    vols.update(spawned_wmos(&placements));
+}
+
+/// The models of the WMO placements that are in the world.
+fn spawned_wmos(placements: &Placements) -> impl Iterator<Item = AssetId<WmoModel>> + '_ {
+    placements
+        .wmos
+        .iter()
+        .filter_map(|uid| placements.by_id.get(uid))
+        .filter_map(|p| match (&p.model, p.spawned) {
+            (ModelHandle::Wmo(h), true) => Some(h.id()),
+            _ => None,
+        })
 }
 
 /// Hand the dead tile's surviving M2 placements to a still-loaded referrer and queue a respawn:
@@ -1578,9 +1746,10 @@ fn release_placement(
     };
     if drop_it {
         if let Some(p) = placements.by_id.remove(&uid) {
+            placements.wmos.remove(&uid);
             // Its unspawned model and props leave the pending count with it.
-            placements.pending_spawns -=
-                usize::from(!p.spawned) + p.doodads.iter().filter(|d| !d.spawned).count();
+            placements.pending_spawns -= usize::from(!p.spawned && p.awaits_ground.is_none())
+                + p.doodads.iter().filter(|d| !d.spawned).count();
             activity.placements_dropped += 1;
             activity.placement_entities_dropped += p.entities.len() as u32;
             for e in p.entities {
@@ -1771,6 +1940,7 @@ mod straddler_tests {
             map_box: None,
             chunks: Vec::new(),
             root_entities: 0,
+            awaits_ground: None,
         }
     }
 
@@ -1871,6 +2041,77 @@ mod straddler_tests {
         assert!(world.resource::<Placements>().unsettled.contains(&7));
     }
 
+    /// A doodad held for the ground tile it stands on is neither a pending spawn nor unsettled;
+    /// that tile's request queues it, and a release while it is held leaves the count alone.
+    #[test]
+    fn a_doodad_held_for_its_ground_tile_is_not_counted() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<M2Model>()
+            .init_asset::<WmoModel>();
+        let server = app.world().resource::<AssetServer>().clone();
+        let mut placements = Placements::default();
+        let d = Doodad {
+            model: "d.mdx".into(),
+            position: [1.0, 2.0, 3.0],
+            rotation: [0.0; 3],
+            scale: 1.0,
+            unique_id: 7,
+        };
+        register_doodad(&mut placements, &server, &d, (3, 4));
+        assert!(placements.hold_for_ground(7, (3, 3)));
+        assert!(!placements.hold_for_ground(7, (3, 3)), "held once");
+        assert_eq!(placements.pending_spawns, 0);
+        assert!(placements.unsettled.is_empty());
+        assert_eq!(placements.by_id[&7].awaits_ground, Some((3, 3)));
+
+        assert_eq!(placements.wake_for_ground(|ground| *ground == (9, 9)), 0);
+        assert_eq!(placements.pending_spawns, 0, "another tile's request");
+        assert_eq!(placements.wake_for_ground(|ground| *ground == (3, 3)), 1);
+        assert_eq!(placements.pending_spawns, 1, "its own tile's request");
+        assert!(placements.unsettled.contains(&7));
+        assert_eq!(placements.by_id[&7].awaits_ground, None);
+        assert!(placements.awaiting_ground.is_empty());
+
+        // A building is never held, and nor is a doodad already up.
+        let w = WmoInstance {
+            model: "w.wmo".into(),
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            unique_id: 9,
+            doodad_set: 0,
+            name_set: 0,
+            bounds: [[0.0; 3], [1.0; 3]],
+        };
+        register_wmo(&mut placements, &server, &w);
+        assert!(!placements.hold_for_ground(9, (3, 3)));
+        assert_eq!(placements.by_id[&9].awaits_ground, None);
+        assert_eq!(placements.pending_spawns, 2);
+
+        // Released while held: the count is the building's alone, and the key leaves the list.
+        assert!(placements.hold_for_ground(7, (3, 3)));
+        assert_eq!(placements.pending_spawns, 1);
+        let mut world = World::new();
+        world.insert_resource(placements);
+        world
+            .run_system_once(
+                |mut commands: Commands, mut placements: ResMut<Placements>| {
+                    release_placement(
+                        &mut commands,
+                        &mut placements,
+                        7,
+                        &mut StreamActivity::default(),
+                    );
+                },
+            )
+            .unwrap();
+        let mut placements = world.remove_resource::<Placements>().unwrap();
+        assert!(!placements.by_id.contains_key(&7));
+        assert_eq!(placements.pending_spawns, 1);
+        placements.wake_for_ground(|_| false);
+        assert!(placements.awaiting_ground.is_empty());
+    }
+
     /// A newly registered doodad or building is unsettled until it can collide; a second referrer
     /// only adds a ref.
     #[test]
@@ -1905,6 +2146,58 @@ mod straddler_tests {
         register_doodad(&mut placements, &server, &d, (3, 5));
         assert!(placements.unsettled.is_empty(), "a second referrer");
         assert_eq!(placements.by_id[&7].refs, 2);
+    }
+
+    /// The interior sync walks the buildings' own list: a building is in it from its registration
+    /// to its release, reads as resident once it has spawned, and no doodad is ever in it.
+    #[test]
+    fn the_interior_sync_walks_the_buildings_alone() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<M2Model>()
+            .init_asset::<WmoModel>();
+        let server = app.world().resource::<AssetServer>().clone();
+        let mut placements = Placements::default();
+        let d = Doodad {
+            model: "d.mdx".into(),
+            position: [1.0, 2.0, 3.0],
+            rotation: [0.0; 3],
+            scale: 1.0,
+            unique_id: 7,
+        };
+        register_doodad(&mut placements, &server, &d, (3, 4));
+        let w = WmoInstance {
+            model: "w.wmo".into(),
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            unique_id: 9,
+            doodad_set: 0,
+            name_set: 0,
+            bounds: [[0.0; 3], [1.0; 3]],
+        };
+        register_wmo(&mut placements, &server, &w);
+        register_wmo(&mut placements, &server, &w);
+        assert_eq!(placements.wmos.iter().copied().collect::<Vec<_>>(), [9]);
+        assert_eq!(spawned_wmos(&placements).count(), 0, "not in the world yet");
+        placements.by_id.get_mut(&7).unwrap().spawned = true;
+        placements.by_id.get_mut(&9).unwrap().spawned = true;
+        let ModelHandle::Wmo(model) = &placements.by_id[&9].model else {
+            panic!("a building");
+        };
+        assert_eq!(spawned_wmos(&placements).collect::<Vec<_>>(), [model.id()]);
+
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, app.world());
+        let mut activity = StreamActivity::default();
+        release_placement(&mut commands, &mut placements, 9, &mut activity);
+        assert_eq!(
+            spawned_wmos(&placements).count(),
+            1,
+            "its second referrer holds it"
+        );
+        release_placement(&mut commands, &mut placements, 9, &mut activity);
+        assert!(placements.wmos.is_empty());
+        assert_eq!(spawned_wmos(&placements).count(), 0);
     }
 
     /// A chunk's MCRF files its doodads under the chunk its vertices cover: the key of a point

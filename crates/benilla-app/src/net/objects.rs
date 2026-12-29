@@ -32,7 +32,9 @@ mod arrival;
 mod item_deactivate;
 mod update;
 
-pub(crate) use update::{release_unheld, Listed, ReleasePending, Released};
+pub(crate) use update::{
+    release_unheld, Listed, ReleasePending, Released, ShownAtOnce, SpawnCreate,
+};
 
 /// `SMSG_GAMEOBJECT_CUSTOM_ANIM` and `SMSG_GAMEOBJECT_DESPAWN_ANIM` (`0x5f8930`, `0x5f8990`): an
 /// event on the object's one-shot channel (`0x5f8c50`), armed at the packet so the hold its play
@@ -169,6 +171,7 @@ pub(crate) struct Scene<'w, 's> {
     pending: Query<'w, 's, (Entity, &'static Guid), With<update::ReleasePending>>,
     creatures: Option<Res<'w, crate::entities::Creatures>>,
     held_displays: Query<'w, 's, &'static mut update::HeldDisplay>,
+    last_stands: Query<'w, 's, &'static crate::creature_anim::LastStandState>,
     /// What our own `ShowHelm` and `ShowCloak` calls left on the model, which a hide bit's edge
     /// ends.
     worn_pins: Query<'w, 's, &'static mut crate::entities::WornPins>,
@@ -1572,8 +1575,9 @@ fn unit_move(
 ///
 /// What the object's effect list holds goes at once, its models closed and its sounds faded
 /// (`ReleaseEffects`, `0x614120`): a unit's release runs it (`CGUnit_C::Release`, `0x5fbc84`), and
-/// every object's destructor does as it is freed (`0x613be2`). `at` is the leave's place in the
-/// wire order.
+/// every object's destructor does as it is freed (`0x613be2`). The missiles stuck in it go just
+/// ahead (`0x6140f0`, at `0x5fbc7d` and `0x613bdb`), so none hangs on the fading body. `at` is the
+/// leave's place in the wire order.
 fn tear_down(mut ent: EntityWorldMut, at: crate::lanes::Stamp, freed: bool) {
     use crate::creature_anim::spell_visual::{SpellKitFx, SpellKitSound};
     let unit = ent
@@ -1582,6 +1586,7 @@ fn tear_down(mut ent: EntityWorldMut, at: crate::lanes::Stamp, freed: bool) {
     if unit || freed {
         let entity = ent.id();
         ent.world_scope(|w| {
+            crate::entities::free_stuck_missiles(w, entity);
             if let Some(mut fx) = w.get_resource_mut::<Messages<SpellKitFx>>() {
                 fx.write(SpellKitFx::Release {
                     entity,

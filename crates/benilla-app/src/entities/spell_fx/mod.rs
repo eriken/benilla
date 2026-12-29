@@ -25,6 +25,7 @@ use crate::creature_anim::spell_visual::FxSlot;
 use crate::creature_anim::{scan_events, AnimSoundEvent, FxClass, FxStage, SpellKitFx};
 use benilla_assets::m2_url;
 use benilla_assets::materials::WowModelMaterial;
+use benilla_world::model_fade::{FadeSet, ModelAlphaPart, PartFade};
 use benilla_world::model_render::{ModelKind, ModelPart};
 use benilla_world::particles;
 use benilla_world::vis_chain::VisChainOnly;
@@ -60,15 +61,22 @@ pub(super) fn ensure_model(fx: &mut SpellFx, asset_server: &AssetServer, path: &
         });
 }
 
-/// Per-instance tint clones, material id → `(RGB loop, attach time)`: one cast is one phase, so an
-/// animated M2Color cannot share the doodad lane's global clock. An entry drops with its material.
+/// Per-instance tint clones, material id → [`FxTint`]: one cast is one phase, so an animated
+/// M2Color cannot share the doodad lane's global clock. An entry drops with its material.
 #[derive(Resource, Default)]
-pub(crate) struct FxTintAnims(
-    HashMap<
-        bevy::asset::AssetId<WowModelMaterial>,
-        (std::sync::Arc<benilla_formats::RgbAnim>, f32),
-    >,
-);
+pub(crate) struct FxTintAnims(HashMap<bevy::asset::AssetId<WowModelMaterial>, FxTint>);
+
+/// One clone's colour loop and attach time. The colour reaches the shader as the row of the clone's
+/// slot in the mat-anim table, `sample − seed` over the tint the material keeps, so the material is
+/// not written again; without a slot (the table has none to spare) its tint is, each frame, and
+/// bevy prepares the material again (a new uniform buffer and bind group).
+pub(crate) struct FxTint {
+    anim: std::sync::Arc<benilla_formats::RgbAnim>,
+    origin: f32,
+    slot: Option<u16>,
+    /// The tint the material holds, which the slot's row is measured from.
+    seed: [f32; 3],
+}
 
 /// Re-sample every live clone's tint on its instance clock. Not capture-gated: `fxview` ages an
 /// effect inside a capture, and no golden scenario spawns one.
@@ -76,17 +84,25 @@ pub(crate) fn tick_fx_tint(
     time: Res<Time>,
     mut reg: ResMut<FxTintAnims>,
     mut materials: ResMut<Assets<WowModelMaterial>>,
+    mut table: ResMut<benilla_world::mat_anim_table::MatAnimTable>,
 ) {
     if reg.0.is_empty() {
         return;
     }
     let now = time.elapsed_secs();
-    reg.0.retain(|id, (anim, origin)| {
-        let Some(mat) = materials.get_mut(*id) else {
+    reg.0.retain(|id, e| {
+        if !materials.contains(*id) {
+            if let Some(slot) = e.slot {
+                table.free(slot);
+            }
             return false; // the instance despawned, and its clone with it
-        };
-        let rgb = anim.sample(now - *origin);
-        mat.extension.tint = Vec4::new(rgb[0], rgb[1], rgb[2], 1.0);
+        }
+        let [r, g, b] = e.anim.sample(now - e.origin);
+        if let Some(slot) = e.slot {
+            table.set(slot, [r - e.seed[0], g - e.seed[1], b - e.seed[2], 0.0]);
+        } else if let Some(mat) = materials.get_mut(*id) {
+            mat.extension.tint = Vec4::new(r, g, b, 1.0);
+        }
         true
     });
 }
@@ -99,22 +115,23 @@ pub(crate) struct FxMaterials<'a> {
     pub(crate) table: &'a mut benilla_world::mat_anim_table::MatAnimTable,
 }
 
-/// One part's material for a new instance: the shared handle, or a per-instance clone when its RGB
-/// or texture transform animates. The UV lane reads `host`'s player.
+/// `shared`, one of a part's materials, for a new instance: the handle itself, or a per-instance
+/// clone when the part's RGB or texture transform animates. The UV lane reads `host`'s player.
 fn fx_part_material(
     part: &EntityPart,
+    shared: &Handle<WowModelMaterial>,
     now: f32,
     host: Entity,
     mats: &mut FxMaterials,
 ) -> Handle<WowModelMaterial> {
     let loops = part.uv_loops();
     if part.rgb_anim.is_none() && !loops.any() {
-        return part.material.clone();
+        return shared.clone();
     }
     // The shared material may still be parked (`model_render::lazy`).
-    benilla_world::model_render::lazy::realize(mats.store, part.material.id());
-    let Some(mut mat) = mats.store.get(part.material.id()).cloned() else {
-        return part.material.clone(); // not built yet, though the parts were checked ready
+    benilla_world::model_render::lazy::realize(mats.store, shared.id());
+    let Some(mut mat) = mats.store.get(shared.id()).cloned() else {
+        return shared.clone(); // not built yet, though the parts were checked ready
     };
     if let Some(anim) = &part.rgb_anim {
         let t0 = anim.sample(0.0);
@@ -134,9 +151,25 @@ fn fx_part_material(
         mat.extension.stage1_uv.z = t1[0];
         mat.extension.stage1_uv.w = t1[1];
     }
+    // Set before the clone is stored, so the store sees one write.
+    let tint_slot = part
+        .rgb_anim
+        .as_ref()
+        .and_then(|_| mats.table.alloc_spare());
+    if let Some(slot) = tint_slot {
+        mat.extension.anim_slots.y = f32::from(slot);
+    }
     let handle = mats.store.add(mat);
     if let Some(anim) = &part.rgb_anim {
-        mats.tint.0.insert(handle.id(), (anim.clone(), now));
+        mats.tint.0.insert(
+            handle.id(),
+            FxTint {
+                anim: anim.clone(),
+                origin: now,
+                slot: tint_slot,
+                seed: anim.sample(0.0),
+            },
+        );
     }
     if loops.any() {
         benilla_world::doodad_anim::register_fx_uv(
@@ -160,6 +193,9 @@ pub(crate) struct EffectHost {
     /// What the emitters do when the instance goes: [`particles::OwnerLoss::Free`] where the
     /// reference closes the model, `Drain` where it ends the effect and lets the cloud finish.
     pub on_owner_loss: particles::OwnerLoss,
+    /// Its mesh parts draw at the instance's composed alpha
+    /// ([`benilla_world::model_fade::ModelAlphaPart`]), as its particles and ribbons always do.
+    pub mesh_fades: bool,
 }
 
 impl EffectHost {
@@ -168,6 +204,7 @@ impl EffectHost {
         Self {
             parent: Some(parent),
             on_owner_loss: particles::OwnerLoss::Free,
+            mesh_fades: false,
         }
     }
 }
@@ -205,10 +242,37 @@ pub(crate) fn attach_effect_visuals(
             if is_ground_decal(p) {
                 p.material.clone()
             } else {
-                fx_part_material(p, now, root, mats)
+                fx_part_material(p, &p.material, now, root, mats)
             }
         })
         .collect();
+    // The blend twins of an instance whose meshes fade; a batch that blends anyway is its own.
+    let fade_blends: Vec<Option<Handle<WowModelMaterial>>> = parts
+        .iter()
+        .zip(&part_materials)
+        .map(|(p, steady)| match &p.fade_blend {
+            Some(blend) if host.mesh_fades && *blend == p.material => Some(steady.clone()),
+            Some(blend) if host.mesh_fades => Some(fx_part_material(p, blend, now, root, mats)),
+            _ => None,
+        })
+        .collect();
+    let dress_fade = |part: &mut EntityCommands, i: usize| {
+        if !host.mesh_fades {
+            return;
+        }
+        let set = FadeSet {
+            steady: &part_materials[i],
+            blend: fade_blends[i].as_ref(),
+            bake_blend: None,
+            zfill: parts[i].zfill.as_ref(),
+        };
+        PartFade::Steady.dress(part, &set);
+        // A skinned or alpha-animated part carries its tag already.
+        part.insert(ModelAlphaPart(root))
+            .insert_if_new(bevy::mesh::MeshTag(benilla_world::mesh_tag::spawn_tag(
+                0, 1.0,
+            )));
+    };
     let (joints, armed) = arm_effect_rig(commands, root, dm, preferred_anim, stage);
     let rig_slot = match (&dm.inverse_bindposes, joints.is_empty()) {
         (Some(ibp), false) => {
@@ -231,7 +295,7 @@ pub(crate) fn attach_effect_visuals(
     // A `CEffect`'s riders follow its player's live sequence; other lanes keep the opening one.
     let seq_host = (armed && stage.is_some()).then_some(root);
     commands.entity(root).with_children(|children| {
-        for (part, material) in parts.iter().zip(&part_materials) {
+        for (i, (part, material)) in parts.iter().zip(&part_materials).enumerate() {
             if part.billboard.is_some() {
                 continue; // spawned as a following card below
             }
@@ -278,9 +342,10 @@ pub(crate) fn attach_effect_visuals(
                     mat_anim,
                 ));
             }
+            dress_fade(&mut child, i);
         }
     });
-    for (part, material) in parts.iter().zip(&part_materials) {
+    for (i, (part, material)) in parts.iter().zip(&part_materials).enumerate() {
         let Some(info) = &part.billboard else {
             continue;
         };
@@ -314,6 +379,7 @@ pub(crate) fn attach_effect_visuals(
                 mat_anim,
             ));
         }
+        dress_fade(&mut spawned, i);
     }
     // Ground quads as projected decals on their joints: texture, blend, fog policy (`0x70baf0`) and
     // RGB loop ride the record. No UV scroll: no effect model with a texture transform has a ground
@@ -489,7 +555,11 @@ struct FxInstance {
 }
 
 /// A unit's effect instances (the client's per-unit `+0xb4` effect list).
+///
+/// A sparse set: only a unit an effect was attached to carries it, and as a table column it would
+/// split its hosts' table in two.
 #[derive(Component, Default)]
+#[component(storage = "SparseSet")]
 pub(super) struct FxAttached {
     instances: Vec<FxInstance>,
 }
@@ -1130,6 +1200,48 @@ mod tests {
             .iter()
             .map(|i| (i.persistent, i.root))
             .collect()
+    }
+
+    /// A clone that went with its instance hands its table slot back zeroed: a kept one would leave
+    /// a long session's effects without slots, each writing its material every frame.
+    #[test]
+    fn a_dropped_clone_gives_its_colour_slot_back() {
+        use benilla_world::mat_anim_table::MatAnimTable;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<WowModelMaterial>()
+            .init_resource::<FxTintAnims>()
+            .init_resource::<MatAnimTable>()
+            .add_systems(Update, tick_fx_tint);
+        let mut table = app.world_mut().resource_mut::<MatAnimTable>();
+        let slot = table.alloc().expect("a fresh table has rows");
+        table.set(slot, [0.5, -0.25, 0.0, 0.0]);
+        let gone = bevy::asset::AssetId::Uuid {
+            uuid: bevy::asset::uuid::Uuid::from_u128(1),
+        };
+        let clone = FxTint {
+            anim: std::sync::Arc::new(benilla_formats::RgbAnim {
+                period: 1.0,
+                step: false,
+                wrap: true,
+                gseq: false,
+                keys: vec![(0.0, [1.0; 3]), (1.0, [0.0; 3])],
+            }),
+            origin: 0.0,
+            slot: Some(slot),
+            seed: [1.0; 3],
+        };
+        app.world_mut()
+            .resource_mut::<FxTintAnims>()
+            .0
+            .insert(gone, clone);
+
+        app.update();
+
+        assert!(app.world().resource::<FxTintAnims>().0.is_empty());
+        let mut table = app.world_mut().resource_mut::<MatAnimTable>();
+        assert_eq!(table.row(slot), [0.0; 4], "its row is identity again");
+        assert_eq!(table.alloc(), Some(slot), "and the next clone takes it");
     }
 
     // ---- the rebuild (`0x60abe0`): a display swap, and the rig heal that takes its shape ----

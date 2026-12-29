@@ -70,7 +70,11 @@ pub fn fade_band(radius: f32) -> Option<(f32, f32)> {
 /// ([`apply_render_fade`]). The appear ramp is `FadeTo` (`0x614f80`), cubic over 2 s from first
 /// visibility; the teardown is the `SWModelFadeout` pump (`0x672ef0`) on the model an object left
 /// behind ([`DespawnFade`]). The interior classifier keeps the light law through either.
+///
+/// A sparse set: a part carries it for the length of one ramp, and as a table column each change
+/// would move its host to another table.
 #[derive(Component, Clone)]
+#[component(storage = "SparseSet")]
 pub struct RenderFade {
     /// `Time::elapsed_secs` the ramp runs from: its arming, or an appear ramp's arrival.
     pub started: f32,
@@ -191,6 +195,54 @@ impl ModelAlphas<'_, '_> {
             }
         }
         alpha
+    }
+}
+
+/// On a mesh part of the model instance it names, whose chain ([`ModelAlphas`]) carries its alpha:
+/// the reference draws an instance's batches at the same `+0x19c` its emitters take (`0x714000`).
+/// For an instance chained to a host, whose parts no unit walk owns; one on a unit's own body
+/// takes the unit's ramps instead.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct ModelAlphaPart(pub Entity);
+
+/// Draw every [`ModelAlphaPart`] at its instance's composed alpha × its batch's animated factor
+/// (`0x707b0b`, `0x707b33`), on the blend twin while the instance is translucent. After
+/// [`publish_model_alpha`], so it sees this frame's host alpha, and over what a walk of the host
+/// wrote in `Update`, which knows no alpha of the instance's own.
+#[allow(clippy::type_complexity)] // one query, the facets of a part's draw
+pub(crate) fn apply_model_alpha_parts(
+    alphas: ModelAlphas,
+    instances: Query<()>,
+    far_twins: Res<crate::model_render::FarSideTwins>,
+    mut parts: Query<(
+        &ModelAlphaPart,
+        &mut MeshTag,
+        &mut MeshMaterial3d<WowModelMaterial>,
+        Option<&crate::doodad_anim::MatAnim>,
+        Option<&FadeMaterials>,
+        Option<&crate::interior::InteriorLit>,
+        Has<crate::model_render::FarSideOfWater>,
+    )>,
+) {
+    for (of, mut tag, mut mat, anim, fm, lit, far_side) in &mut parts {
+        if !instances.contains(of.0) {
+            continue; // a card outlives its freed instance by a frame, at the alpha it had
+        }
+        let alpha = alphas.get(of.0);
+        let bits = crate::mesh_tag::with_alpha(tag.0, alpha * anim.map_or(1.0, |a| a.current));
+        if tag.0 != bits {
+            tag.0 = bits;
+        }
+        if let Some(fm) = fm {
+            let want = crate::model_render::far_resolved(
+                fm.material_for(lit, alpha < 1.0),
+                far_side,
+                &far_twins,
+            );
+            if mat.0 != *want {
+                mat.0 = want.clone();
+            }
+        }
     }
 }
 
@@ -501,7 +553,11 @@ pub fn apply_render_fade(
 /// object's create block is processed (`0x4651a0` → `0x465c50` → the type's appear handler →
 /// `0x613af0`), so the ramp runs from the arrival; here it is held while a loading cover is up,
 /// so it never plays behind one.
+///
+/// A sparse set: a part carries it only until its fade arms, and as a table column each change
+/// would move its host to another table.
 #[derive(Component, Clone)]
+#[component(storage = "SparseSet")]
 pub struct PendingAppearFade {
     /// `Time::elapsed_secs` when the part began waiting, the backstop timeout's origin.
     pub since: f32,
@@ -515,7 +571,11 @@ const PENDING_TIMEOUT_SECS: f32 = 8.0;
 /// The appear fade's clock on a streamed unit's root. The reference fades a unit and its attached
 /// models as one, so a part that resolves later (a held item) joins this ramp; it is dropped when
 /// the ramp ends, after which a new part spawns steady.
+///
+/// A sparse set: a unit carries it only until its ramp ends, and as a table column each change
+/// would move its host to another table.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[component(storage = "SparseSet")]
 pub enum UnitAppearFade {
     /// Waiting for the world to be shown: since `since`, the backstop's origin, with the ramp
     /// running from `arrived`.
@@ -738,7 +798,11 @@ impl PartFade {
 /// type-4/5 block arm `0x465fd0` only discards its guids) reach the object destroy `0x464920`,
 /// whose vtable slot 1 (base `0x6145e0`) hands the model to the `SWModelFadeout` scheduler
 /// (`0x672df0`): the object is freed at once and its orphaned model fades out.
+///
+/// A sparse set: an object carries it only while it fades out, and as a table column each change
+/// would move its host to another table.
 #[derive(Component)]
+#[component(storage = "SparseSet")]
 pub struct DespawnFade {
     pub(crate) started: f32,
 }
@@ -868,7 +932,16 @@ pub fn plugin(app: &mut App) {
     // After every `Update` fade writer and the self feather, before the effect sims that read it.
     .add_systems(
         PostUpdate,
-        publish_model_alpha.before(crate::billboard::BillboardPlace),
+        (
+            publish_model_alpha,
+            // Ahead of the sweep that realizes a bound blend twin, or the swap would blink, and of
+            // the depth-prime twins, which mirror the tag.
+            apply_model_alpha_parts
+                .before(crate::model_render::lazy::realize_bound)
+                .before(crate::zfill::sync_zfill_twins),
+        )
+            .chain()
+            .before(crate::billboard::BillboardPlace),
     );
 }
 

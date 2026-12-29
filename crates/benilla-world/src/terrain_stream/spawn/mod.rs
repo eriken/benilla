@@ -75,7 +75,8 @@ fn retire_failed_placements(placements: &mut Placements, asset_server: &AssetSer
         })
     };
     for p in by_id.values_mut() {
-        if !p.spawned {
+        // A doodad held for its ground tile is not counted as pending: it retires once queued.
+        if !p.spawned && p.awaits_ground.is_none() {
             let id = match &p.model {
                 ModelHandle::M2(h) => h.id().untyped(),
                 ModelHandle::Wmo(h) => h.id().untyped(),
@@ -151,6 +152,10 @@ pub(super) fn spawn_loaded_placements(
     let deadline = Instant::now() + SPAWN_BUDGET;
 
     'placements: for (&unique_id, p) in by_id.iter_mut() {
+        // Held for the ground tile it stands on (`Placements::hold_for_ground`).
+        if p.awaits_ground.is_some() {
+            continue;
+        }
         // 1. The model's own geometry, once; a WMO also resolves its doodad props for step 2.
         if !p.spawned {
             let entities = match &p.model {
@@ -235,10 +240,11 @@ pub(super) fn spawn_loaded_placements(
                     // because a placement has no root entity to carry the bound. The anim-host root
                     // is skipped: with no geometry it has no `Aabb`, and would only pad the counts.
                     let anim_root = host.as_ref().map(|h| h.root);
+                    let sphere = doodad_key(p.transform, center, radius);
                     for e in ents.iter().filter(|e| Some(**e) != anim_root) {
                         commands
                             .entity(*e)
-                            .insert(crate::exterior_cull::ExteriorScene);
+                            .insert((crate::exterior_cull::ExteriorScene, sphere));
                     }
                     // The collision hull, welded into the owner tile's batch: the body's alone, as
                     // the mouse pick tests the drawn batches (`interact::DoodadOccluders`).
@@ -409,11 +415,23 @@ pub(super) fn spawn_loaded_placements(
                     // A world WMO is exterior scene too (`0x6856c0`, fed by the same walk
                     // `0x682fa0`): from inside one building, another draws only through a portal
                     // window. The tag is unconditional; the camera's own building is exempted per
-                    // frame from `CameraInteriorClaim`.
+                    // frame from `CameraInteriorClaim`. The horizon tests the placement's box alone.
+                    let building = instance.or(ents.first().copied());
+                    if let (Some(building), Some(b)) = (building, p.map_box) {
+                        let mut whole = crate::horizon::PlacementBox::from_wow(b);
+                        let [a, c] = m.bounds.map(wow_to_bevy);
+                        whole.cover(p.transform, &Aabb::from_min_max(a.min(c), a.max(c)));
+                        commands.entity(building).insert(whole);
+                    }
                     for e in &ents {
                         commands
                             .entity(*e)
                             .insert(crate::exterior_cull::ExteriorScene);
+                        if let Some(building) = building {
+                            commands
+                                .entity(*e)
+                                .insert(crate::horizon::HorizonKey::Building(building));
+                        }
                     }
                     // Tie each group's submeshes (`by_batch` is index-parallel with them) to the
                     // instance. A portal-less building keeps every group visible but still gets an
@@ -471,6 +489,11 @@ pub(super) fn spawn_loaded_placements(
                             commands
                                 .entity(e)
                                 .insert(crate::exterior_cull::ExteriorScene);
+                            if let Some(building) = building {
+                                commands
+                                    .entity(e)
+                                    .insert(crate::horizon::HorizonKey::Building(building));
+                            }
                         }
                         if let Some(instance) = p.portal_instance {
                             let groups: Arc<[u16]> = Arc::from([gi as u16].as_slice());
@@ -549,6 +572,8 @@ pub(super) fn spawn_loaded_placements(
 
         // 2. Each WMO doodad prop as its M2 lands; its entities join `p.entities`.
         let portal_instance = p.portal_instance;
+        // The entity its `PlacementBox` is on, as the building's own spawn chose it.
+        let building = portal_instance.or(p.entities.first().copied());
         for d in &mut p.doodads {
             if d.spawned {
                 continue;
@@ -699,6 +724,16 @@ pub(super) fn spawn_loaded_placements(
             // group's MODR list), so a prop is drawn from any of them. The anim-host root is
             // skipped, as at the ADT site.
             let anim_root = host.as_ref().map(|h| h.root);
+            let sphere = doodad_key(d.transform, center, radius);
+            if let (Some(building), Some(bound)) = (building, anim_bound) {
+                let placed = d.transform;
+                commands.queue(move |world: &mut World| {
+                    if let Some(mut whole) = world.get_mut::<crate::horizon::PlacementBox>(building)
+                    {
+                        whole.cover(placed, &bound);
+                    }
+                });
+            }
             if let (Some(instance), false) = (portal_instance, d.groups.is_empty()) {
                 for &entity in ents.iter().filter(|e| Some(**e) != anim_root) {
                     commands.entity(entity).insert((
@@ -709,6 +744,7 @@ pub(super) fn spawn_loaded_placements(
                         // Exterior scene with its building, exempt in the camera's own; a prop no
                         // group names has no instance key, so it stays untagged.
                         crate::exterior_cull::ExteriorScene,
+                        sphere,
                     ));
                 }
             }
@@ -908,6 +944,14 @@ pub fn m2_anim_bound(bounds: &Option<M2Bounds>) -> Option<Aabb> {
     (hi.cmpgt(lo).any()).then(|| Aabb::from_min_max(lo, hi))
 }
 
+/// A placed doodad's sphere as the horizon tests it, off its [`m2_fade`] sphere.
+fn doodad_key(placed: Transform, center: Vec3, radius: f32) -> crate::horizon::HorizonKey {
+    crate::horizon::HorizonKey::Doodad {
+        center: placed.transform_point(center),
+        radius,
+    }
+}
+
 /// An M2's fade sphere: authored sphere radius × scale, centred on the authored box (model-local).
 pub fn m2_fade(bounds: &Option<M2Bounds>, scale: f32) -> (f32, Vec3) {
     match bounds {
@@ -958,6 +1002,7 @@ mod retire_tests {
             map_box: None,
             chunks: Vec::new(),
             root_entities: 0,
+            awaits_ground: None,
         }
     }
 
@@ -992,7 +1037,12 @@ mod retire_tests {
         let m2: Handle<M2Model> = server.load("mpq://missing/tree.m2");
         let wmo: Handle<WmoModel> = server.load("mpq://missing/hall.wmo");
         let loading: Handle<M2Model> = Handle::default();
-        let ids = [m2.id().untyped(), wmo.id().untyped()];
+        let held_m2: Handle<M2Model> = server.load("mpq://missing/held.m2");
+        let ids = [
+            m2.id().untyped(),
+            wmo.id().untyped(),
+            held_m2.id().untyped(),
+        ];
         {
             let mut pl = app.world_mut().resource_mut::<Placements>();
             pl.by_id.insert(1, placement(ModelHandle::M2(m2), vec![]));
@@ -1000,12 +1050,17 @@ mod retire_tests {
             // A handle that was never loaded is not a failure: it keeps waiting.
             pl.by_id
                 .insert(3, placement(ModelHandle::M2(loading), vec![]));
+            // A doodad held for its ground tile is not pending, so it is not retired here.
+            let mut held = placement(ModelHandle::M2(held_m2), vec![]);
+            held.awaits_ground = Some((1, 1));
+            pl.by_id.insert(4, held);
             pl.pending_spawns = 3;
         }
         settle(&mut app, &ids);
         let pl = app.world().resource::<Placements>();
         assert!(pl.by_id[&1].spawned && pl.by_id[&2].spawned);
         assert!(!pl.by_id[&3].spawned);
+        assert!(!pl.by_id[&4].spawned);
         assert_eq!(pl.pending_spawns, 1);
     }
 
