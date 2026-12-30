@@ -26,8 +26,10 @@
 //! the rider with the deck before the move and re-reads its deck-local pose after it, which for
 //! one rigid frame at one instant gives the same contacts up to float rounding.
 
+use crate::capsule::query_aabb;
 use crate::resolve_clip::{
-    earliest_contact, HitRecord, TraceWorld, MANIFOLD_PLANES, PRISM_FACE_TABLE,
+    earliest_contact, multi_plane_clip, ClipPoly, HitRecord, TraceWorld, MANIFOLD_PLANES,
+    PRISM_FACE_TABLE,
 };
 use crate::resolve_integrator::{resolve_fall_land, IntegSeam, IntegState, SubstepSweep};
 use crate::resolve_modes::{fall_mode_resolve, transport_mode_resolve, TransportSweep};
@@ -35,7 +37,7 @@ use crate::resolve_multipass::SweepRes;
 use crate::resolve_query::swept_world_query;
 use crate::resolve_state::MaskSelectInput;
 use crate::resolve_substep::SweepOut;
-use crate::resolve_toolkit::{Aabb, Plane};
+use crate::resolve_toolkit::{capsule_kdop_planes, Aabb, Plane};
 use crate::resolve_walkmode::{resolve_walk_mode, WalkSeam};
 
 #[inline]
@@ -139,6 +141,9 @@ pub struct Resolution {
     pub started_fall: bool,
     /// A fall ended on the ground or by the stall rules (`0x7c6290`, 0x2000 cleared).
     pub landed: bool,
+    /// A rise met a ceiling (`0x635790`) and the fall restarted there from rest (`0x633220`): the
+    /// feet at the strike, the last one's.
+    pub head_strike: Option<[f32; 3]>,
     /// The record, in the last substep's list, of the facet the walk ended on or the fall landed
     /// on (`0x6173b0`'s owner, the ground or transport).
     pub ground_record: Option<usize>,
@@ -323,6 +328,9 @@ pub fn resolve(
         }
         cache.cache_box = query_box;
         out.substeps += 1;
+        // A walk that finds no floor and a fall that lands on one at once would trade the move
+        // forever: the walk's box holds every floor within a millisecond's fall of the feet.
+        debug_assert!(out.substeps < 10_000, "the move makes no progress");
         // A record index names a facet of this substep's list only: a new list drops the old
         // answer, and this substep's resolver gives its own.
         out.ground_record = None;
@@ -425,6 +433,9 @@ pub fn resolve(
                 &mut seam,
                 fall_sweep,
             );
+            if seam.head_strike_time.is_some() {
+                out.head_strike = Some(body.st.pos);
+            }
             if seam.stop_falling {
                 // The rest of `StopFalling` (`0x7c6290`): `0x7c5cd0(0)` re-anchors, now off the
                 // fall, so the heading comes from the held bits, then `0x7c5c20(0)` stores the
@@ -593,6 +604,31 @@ fn reanchor(body: &mut Body) {
         body.st.f68 = (f(body.walk[0]) / f(speed)) as f32;
         body.st.f6c = (f(body.walk[1]) / f(speed)) as f32;
     }
+}
+
+/// `CMovement::IsVolumeObstructed` (`0x631670`, `systems/collision/contact.md#obstruction-test`):
+/// whether a volume `height` tall and `radius` in half-width, its feet at `pos`, meets a facet, or
+/// stands over a world that is not loaded.
+///
+/// Deviation: aboard a transport the caller gives the world position for both the query and the
+/// planes, because the reference builds the planes at the deck-local `+0x10` (`0x631799`) and clips
+/// world facets by them, a frame mix-up that tests the wrong place.
+pub fn is_obstructed(pos: [f32; 3], height: f32, radius: f32, world: &mut impl World) -> bool {
+    let (min, max) = query_aabb(pos, radius, height);
+    let mut facets = Vec::new();
+    if !world.query((min, max), min, max, &mut facets) {
+        return true;
+    }
+    let planes = capsule_kdop_planes(&pos, height, radius);
+    facets.iter().any(|facet| {
+        let mut poly = ClipPoly {
+            attrs: [-1; 15],
+            count: 3,
+            ..Default::default()
+        };
+        poly.verts[..3].copy_from_slice(&facet.basis);
+        multi_plane_clip(&mut poly, &planes)
+    })
 }
 
 /// One sweep `0x632ba0` of the body from its position along the unit vector `dir` for `dist` over

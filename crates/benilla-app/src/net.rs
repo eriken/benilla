@@ -901,6 +901,8 @@ pub(crate) enum MoveKind {
     StopTurn,
     Jump,
     FallLand,
+    /// A rise stopped by a ceiling (`0x61a800` → `0x602cd0`), the fall restarted from rest.
+    FallReset,
     StartSwim,
     StopSwim,
     /// The pitch keys' sends, the drain's tags 0xb, 0xc and 0xd (`0x61a240`, `0x61a2e0`).
@@ -932,6 +934,7 @@ impl MoveKind {
             MoveKind::StopTurn => op::MSG_MOVE_STOP_TURN,
             MoveKind::Jump => op::MSG_MOVE_JUMP,
             MoveKind::FallLand => op::MSG_MOVE_FALL_LAND,
+            MoveKind::FallReset => op::CMSG_MOVE_FALL_RESET,
             MoveKind::StartSwim => op::MSG_MOVE_START_SWIM,
             MoveKind::StopSwim => op::MSG_MOVE_STOP_SWIM,
             MoveKind::StartPitchUp => op::MSG_MOVE_START_PITCH_UP,
@@ -1247,6 +1250,8 @@ pub(crate) enum ClientCommand {
     CancelAura {
         spell_id: u32,
     },
+    /// `CMSG_CANCEL_GROWTH_AURA`: our character has no room to grow where it stands (`0x60b1d0`).
+    CancelGrowthAura,
     /// `CMSG_SET_ACTION_BUTTON`: `button` is the Lua action id minus 1, `packed` is
     /// `kind<<24 | action` (0 clears). Client-authoritative, no answer.
     SetActionButton {

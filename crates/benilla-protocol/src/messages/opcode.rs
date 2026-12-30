@@ -210,6 +210,9 @@ pub const SMSG_PET_DISMISS_SOUND: u16 = 0x0325; // 805
 /// Our own server-driven spline (Charge, taxi) finished: `MovementInfo` at the endpoint, the
 /// `splineId`, and a float the server skips (`MoveSplineDone::ReadFromWorldPacket`).
 pub const CMSG_MOVE_SPLINE_DONE: u16 = 0x02C9; // 713
+/// Our rise met a ceiling and the fall restarted from rest: `MovementInfo` with a zero fall time and
+/// launch speed. vmangos keeps it and relays it to no one (`MovementHandler.cpp:372`).
+pub const CMSG_MOVE_FALL_RESET: u16 = 0x02CA; // 714
 /// Our movement clock skipped (a stall, a long frame): the mover and the missing milliseconds.
 /// vmangos shifts its clock, and re-creates a just-boarded transport (`MovementHandler.cpp:989`).
 pub const CMSG_MOVE_TIME_SKIPPED: u16 = 0x02CE; // 718
@@ -491,6 +494,7 @@ pub const CMSG_FAR_SIGHT: u16 = 0x027A; // 634
 pub const SMSG_CLEAR_FAR_SIGHT_IMMEDIATE: u16 = 0x020D; // 525
 /// Stop auto-repeat: empty body, sent from the local cancel (`0x6ea080`), so on every cancel.
 pub const CMSG_CANCEL_AUTO_REPEAT_SPELL: u16 = 0x026D; // 621
+pub const CMSG_CANCEL_GROWTH_AURA: u16 = 0x029B; // 667
 
 // Keepalive: the 1.12 client pings every 30 s (`0x537ff0`) with `u32 sequence`, `u32 lastRtt`,
 // and the pong echoes the sequence. vmangos kicks after more than 2 pings under 27 s apart.

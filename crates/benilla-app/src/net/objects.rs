@@ -3,7 +3,8 @@
 //! [`Scene`] whose commands apply before the next event's, so a create's store and speeds are live
 //! components by the time the next block reads them. An `SMSG_UPDATE_OBJECT`'s blocks and its
 //! passes are [`update`]'s.
-use benilla_assets::coords::bevy_to_wow;
+use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
+use benilla_collision::transport_facing::setfacing_to_world;
 use benilla_protocol::{
     EntityKind, MonsterMoveFacing, MoveSpeeds, ObjectFields, SpeedKind, SplineMode,
 };
@@ -18,10 +19,10 @@ use benilla_world::model_fade::DespawnFade;
 use benilla_world::vis_chain::VisChainOnly;
 
 use super::motion::{
-    catch_up, create_spline, far_stop, gameobject_rotation, monster_move_spline, pose_transform,
-    resolve_facing, ridden_create_path, set_raw_facing, smoothed, snap_from_three_yards,
-    trace_create_spline, trace_move_snap, wire_yaw, write_pose, HeldSpline, MoverWorld,
-    SplineStopped, ROOT_APPLY_WIPE,
+    catch_up, create_spline, duration_ms as path_duration_ms, far_stop, from_where_it_stands,
+    gameobject_rotation, monster_move_spline, pose_transform, resolve_facing, ridden_create_path,
+    set_raw_facing, smoothed, snap_from_three_yards, trace_create_spline, trace_move_snap,
+    wire_yaw, write_pose, HeldSpline, MoverWorld, SplineStopped, ROOT_APPLY_WIPE,
 };
 use super::{
     ActiveMover, FieldChanged, Guid, GuidIndex, NetCommands, NetEntity, NetHandlerApp, ObjectStore,
@@ -677,6 +678,9 @@ fn on_unit_move(In(ev): In<SessionEvent>, mut sc: Scene, world: Option<MoverWorl
     }
 }
 
+/// The run speed of a unit whose create carried none: vmangos `baseMoveSpeed[MOVE_RUN]`.
+const UNSENT_RUN_SPEED: f32 = 7.0;
+
 fn on_monster_move(In(ev): In<SessionEvent>, mut sc: Scene) {
     if let SessionEvent::MonsterMove {
         guid,
@@ -717,26 +721,69 @@ fn on_monster_move(In(ev): In<SessionEvent>, mut sc: Scene) {
                 sc.commands.entity(e).insert(HeldSpline);
             }
         }
-        // A stop 3 yd or more from the unit runs as a path there, its form's run-mode flag `0x100`
-        // set (`0x601a28`) ([`far_stop`]).
-        let far = stop
-            .then(|| sc.index.0.get(&guid).copied())
-            .flatten()
-            .and_then(|e| {
-                let from = match transport {
-                    Some(_) => sc.riders.get(e).ok().map(|r| r.local_pos),
-                    None => sc
-                        .transforms
-                        .get(e)
-                        .ok()
-                        .map(|t| bevy_to_wow(t.translation)),
-                }?;
-                let run = sc.speeds.get(e).map_or(0.0, |u| u.0.run);
-                far_stop(from, start, run)
-            });
-        let (path, duration_ms, stop, run_mode) = match far {
-            Some((leg, ms)) => (leg, ms, false, true),
-            None => (path, duration_ms, stop, run_mode),
+        // Where the unit stands, in the frame the packet speaks: a deck's when it names one, for a
+        // unit it takes aboard too (`0x603f00` sets the transport first).
+        let unit = sc.index.0.get(&guid).copied();
+        let standing = unit.and_then(|e| {
+            let world = sc.transforms.get(e).ok()?.translation;
+            let Some(t) = transport else {
+                return Some(bevy_to_wow(world));
+            };
+            match sc.riders.get(e) {
+                Ok(r) if r.transport_guid == t => Some(r.local_pos),
+                _ => {
+                    let deck = sc.transforms.get(*sc.index.0.get(&t)?).ok()?;
+                    Some(crate::transport::off_the_world(deck, world))
+                }
+            }
+        });
+        trace_move_snap(guid, standing, start, stop, duration_ms);
+        // The path runs from there, at its sent speed up to the cap; a stop 3 yd or more off is one
+        // too, its form's run-mode flag `0x100` set (`0x601a28`) ([`far_stop`]). One with nothing
+        // to walk installs none, and turns the unit now (`0x60205e`). A deck we do not hold has no
+        // frame to stand in: its path stays as sent.
+        let run = unit
+            .and_then(|e| sc.speeds.get(e).ok())
+            .map_or(UNSENT_RUN_SPEED, |u| u.0.run);
+        // The packet's last point, where a move that installs no path ends (`0x6020c2`).
+        let end = path.last().copied().unwrap_or(start);
+        let near_stop = stop;
+        let (start, path, duration_ms, run_mode) = match standing {
+            Some(at) => {
+                let (path, ms, run_mode) = if stop {
+                    let (leg, ms) = far_stop(at, start, run).unwrap_or_default();
+                    (leg, ms, true)
+                } else {
+                    let path = from_where_it_stands(path, at, flying);
+                    let ms = path_duration_ms(&path, duration_ms, run, flying).unwrap_or(0);
+                    (path, ms, run_mode)
+                };
+                let sets_off = ms > 0 && !rooted;
+                let start = match path.first() {
+                    Some(&first) if sets_off => first,
+                    // With no path the mover stops at the packet's end (`0x6020cd` → `0x618750`):
+                    // it is put there from 3 yd or more, and else stands (`0x616d30` → `0x616d60`).
+                    _ => snap_from_three_yards(at, end),
+                };
+                (start, path, ms, run_mode)
+            }
+            None => (start, path, duration_ms, run_mode),
+        };
+        let stop = duration_ms == 0 || path.len() < 2;
+        let near_stop = near_stop && stop;
+        // Turning now, `0x602e80` looks the target up among units alone (type mask 8, `0x602e9d`).
+        let facing = match facing {
+            MonsterMoveFacing::Target(t)
+                if (stop || rooted)
+                    && !sc.index.0.get(&t).is_some_and(|&te| {
+                        sc.nets
+                            .get(te)
+                            .is_ok_and(|n| matches!(n.kind, EntityKind::Unit | EntityKind::Player))
+                    }) =>
+            {
+                MonsterMoveFacing::None
+            }
+            facing => facing,
         };
         let smooth = sc.index.0.get(&guid).is_some_and(|&e| {
             let flags = sc.stores.get(e).map_or(0, |s| s.0.unit_flags());
@@ -754,6 +801,7 @@ fn on_monster_move(In(ev): In<SessionEvent>, mut sc: Scene) {
             path,
             facing,
             stop,
+            near_stop,
             duration_ms,
             flying,
             run_mode,
@@ -1603,10 +1651,10 @@ fn tear_down(mut ent: EntityWorldMut, at: crate::lanes::Stamp, freed: bool) {
 }
 
 /// `SMSG_MONSTER_MOVE` or `SMSG_MONSTER_MOVE_TRANSPORT`: settles transport membership, then
-/// attaches the spline, or clears it and turns the unit to the facing at once. With a
-/// `transport`, `start`, the path and an `Angle` facing are deck-local and the unit rides as a
-/// [`TransportRider`]; without one, a riding unit leaves the deck, as vmangos drops it
-/// (`MoveSplineInit.cpp:156-159`).
+/// attaches the spline, or clears it and turns the unit to the facing at once. `start` is where the
+/// unit stands as it sets off, or once the packet has stopped it. With a `transport`, `start` and
+/// the path are deck-local and the unit rides as a [`TransportRider`]; without one, a riding unit
+/// leaves the deck, as vmangos drops it (`MoveSplineInit.cpp:156-159`).
 fn monster_move(
     guid: u64,
     transport: Option<u64>,
@@ -1615,6 +1663,8 @@ fn monster_move(
     path: Vec<[f32; 3]>,
     facing: MonsterMoveFacing,
     stop: bool,
+    // A stop under 3 yd from the unit, which leaves its precast and its arrow alone.
+    near_stop: bool,
     duration_ms: u32,
     flying: bool,
     run_mode: bool,
@@ -1628,21 +1678,9 @@ fn monster_move(
     remote: &mut Query<&mut RemoteMotion>,
 ) {
     if let Some(&e) = index.0.get(&guid) {
-        // The desync readout: the gap between where we draw the unit and where its path begins.
-        trace_move_snap(
-            guid,
-            // Both sides in one frame: a deck packet's `start` is compared to the local pose.
-            match transport {
-                Some(_) => riders.get(e).ok().map(|r| r.local_pos),
-                None => transforms.get(e).ok().map(|t| bevy_to_wow(t.translation)),
-            },
-            start,
-            stop,
-            duration_ms,
-        );
         // A rooted unit takes no path: `0x6187a0`, the only route into the spline installer
-        // `0x7c6a50`, returns on ROOT (`0x6187c2`). Only the path is refused: the un-nock tail runs
-        // on every path (`0x6020ef`), and the rest for a rooted unit is untraced.
+        // `0x7c6a50`, returns on ROOT (`0x6187c2`). Only the path is refused: the unit is stopped
+        // at the packet's end as by a path too short to walk (`0x601fee` → `0x60205e`).
         let spline = if rooted {
             None
         } else {
@@ -1674,28 +1712,26 @@ fn monster_move(
                 .map(|t| bevy_to_wow(t.translation))
         };
         // Transport membership, settled before any pose is read and whether or not the path was
-        // refused: the root gate refuses only the path. An `Angle` facing is deck-local
-        // (`MoveSplineInit.cpp:87`); a `Spot` or `Target` is not converted server-side, so it is
-        // rebased by the deck's yaw.
-        let deck_yaw = |t: u64| {
-            index
-                .0
-                .get(&t)
-                .and_then(|&te| transforms.get(te).ok())
-                .map(|tf| tf.rotation.to_euler(EulerRot::YXZ).0)
-        };
+        // refused: the root gate refuses only the path.
         // The unit's own position anchors the bearing (`0x6020a5`, `0x602ec1`, its world
         // `GetPosition`), not the wire's `start`.
         let world_pos = transforms.get(e).ok().map(|tf| bevy_to_wow(tf.translation));
+        // `start` is the unit's own place unless a pathless move put it at the packet's end.
+        let unmoved = world_pos.is_none_or(|p| p == start);
         if let Some(t) = transport {
-            let local_facing = match face_now {
-                MonsterMoveFacing::None => None,
-                MonsterMoveFacing::Angle(a) => Some(a),
-                other => world_pos
-                    .and_then(|p| resolve_facing(other, p, target_pos))
-                    .zip(deck_yaw(t))
-                    .map(|(world, yaw)| world - yaw),
-            };
+            // A `Spot` is deck-local, carried to the world (`0x602096` → `0x7c4930`); the world
+            // facing, an `Angle` as sent, is then stored less the deck's (`0x7c6eb0`).
+            let deck = index.0.get(&t).and_then(|&te| transforms.get(te).ok());
+            let local_facing = deck.zip(world_pos).and_then(|(deck, p)| {
+                let face_now = match face_now {
+                    MonsterMoveFacing::Spot(spot) => MonsterMoveFacing::Spot(bevy_to_wow(
+                        crate::transport::on_deck(deck, spot, 0.0).0,
+                    )),
+                    other => other,
+                };
+                let yaw = deck.rotation.to_euler(EulerRot::YXZ).0;
+                resolve_facing(face_now, p, target_pos).map(|world| setfacing_to_world(yaw, world))
+            });
             match riders.get_mut(e) {
                 Ok(mut rider) => {
                     rider.transport_guid = t;
@@ -1734,21 +1770,20 @@ fn monster_move(
                 }
             }
         }
-        // Every spline move un-nocks and ends the precast here. The handler `0x6018f0` (opcodes
+        // A spline move un-nocks and ends the precast here. The handler `0x6018f0` (opcodes
         // 0xDD, 0x2AE) ends through `0x60d040` with the unit's own `+0xc8c` (`0x6020e8`) and
         // `0x60f530` (un-nock) on every path but one: a stop within 3 yd of the stop point jumps
         // past both (`0x6019e4`). The end's loot release reads the flags the path just wrote: a
         // path's install starts the move (`0x7c6ad4`), a refused one stops it (`0x6187b1`).
-        commands
-            .entity(e)
-            .remove::<crate::creature_anim::NockLatch>();
-        crate::creature_anim::end_precast(
-            commands,
-            e,
-            crate::creature_anim::PrecastTail::Moving(!rooted),
-        );
-        if rooted {
-            return;
+        if !near_stop {
+            commands
+                .entity(e)
+                .remove::<crate::creature_anim::NockLatch>();
+            crate::creature_anim::end_precast(
+                commands,
+                e,
+                crate::creature_anim::PrecastTail::Moving(spline.is_some()),
+            );
         }
         // The path rides on the mover state, which it outranks while it lives (the anim
         // selector's `unify`) and stops where it ends.
@@ -1758,6 +1793,14 @@ fn monster_move(
             }
             // A stop keeps the id, which the server awaits back for a player-driven unit.
             None => {
+                if transport.is_none() && !unmoved {
+                    if let Ok(mut t) = transforms.get_mut(e) {
+                        t.translation = wow_to_bevy(start);
+                    }
+                    if let Ok(mut rm) = remote.get_mut(e) {
+                        rm.wow_pos = start;
+                    }
+                }
                 commands
                     .entity(e)
                     .remove::<Spline>()
@@ -3608,6 +3651,7 @@ mod tests {
                             path.clone(),
                             MonsterMoveFacing::None,
                             false,
+                            false,
                             3000,
                             false,
                             true,
@@ -3692,6 +3736,7 @@ mod tests {
                             vec![[0.0, 0.0, 0.0], [30.0, 0.0, 0.0]],
                             MonsterMoveFacing::None,
                             false,
+                            false,
                             3000,
                             false,
                             true,
@@ -3771,6 +3816,7 @@ mod tests {
                         deck_path.clone(),
                         MonsterMoveFacing::Angle(1.25),
                         false,
+                        false,
                         3000,
                         false,
                         true,
@@ -3825,6 +3871,7 @@ mod tests {
                         world_path.clone(),
                         MonsterMoveFacing::None,
                         false,
+                        false,
                         3000,
                         false,
                         true,
@@ -3848,10 +3895,94 @@ mod tests {
             assert_eq!(w.entity(e).get::<Spline>().expect("a path").deck, None);
         }
 
+        /// With no path on a transport the facing is stored deck-local: an `Angle` is a world facing
+        /// less the deck's (`0x60206d` → `0x6198e0` → `0x7c6eb0`), a `Spot` a deck-local point
+        /// carried to the world (`0x602096` → `0x7c4930`) before the unit heads to it, and a
+        /// `Target` stands in the world already. A deck not streamed leaves the facing as it was.
+        #[test]
+        fn with_no_path_on_a_deck_the_facing_converts_from_the_reference_frames() {
+            use std::f32::consts::{FRAC_PI_2, PI, TAU};
+            const BOAT: u64 = 0x2000_0000_0000_0007;
+            const MARK: u64 = 0xF130_0000_0000_0099;
+            const KEPT: f32 = 0.25;
+            // The deck stands at (100, 200, 30), turned a quarter left: its +x is the world's +y.
+            // The unit stands at deck-local (2, 0, 0), the world's (100, 202, 30), and the mark at
+            // the world's (110, 202, 30).
+            let run = |facing: MonsterMoveFacing, streamed: bool, riding: bool| {
+                let mut w = World::new();
+                let e = standing_unit(&mut w);
+                *w.get_mut::<Transform>(e).unwrap() =
+                    Transform::from_translation(benilla_assets::coords::wow_to_bevy([
+                        100.0, 202.0, 30.0,
+                    ]));
+                if riding {
+                    w.entity_mut(e).insert(crate::transport::TransportRider {
+                        transport_guid: BOAT,
+                        local_pos: [2.0, 0.0, 0.0],
+                        local_orientation: KEPT,
+                    });
+                }
+                let boat = w
+                    .spawn(
+                        Transform::from_translation(benilla_assets::coords::wow_to_bevy([
+                            100.0, 200.0, 30.0,
+                        ]))
+                        .with_rotation(Quat::from_rotation_y(FRAC_PI_2)),
+                    )
+                    .id();
+                let mark = w
+                    .spawn(Transform::from_translation(
+                        benilla_assets::coords::wow_to_bevy([110.0, 202.0, 30.0]),
+                    ))
+                    .id();
+                let mut index = w.resource_mut::<GuidIndex>();
+                index.0.insert(MARK, mark);
+                if streamed {
+                    index.0.insert(BOAT, boat);
+                }
+                arrive_on(&mut w, Some(BOAT), [2.0, 0.0, 0.0], facing, 0, false);
+                w.get::<crate::transport::TransportRider>(e)
+                    .expect("rides the deck")
+                    .local_orientation
+            };
+            for (facing, want) in [
+                (MonsterMoveFacing::Angle(2.0), 2.0 - FRAC_PI_2),
+                (MonsterMoveFacing::Angle(0.5), 0.5 - FRAC_PI_2 + TAU),
+                // Ahead of the unit on the deck, to its left, and behind it.
+                (MonsterMoveFacing::Spot([12.0, 0.0, 0.0]), 0.0),
+                (MonsterMoveFacing::Spot([2.0, 5.0, 0.0]), FRAC_PI_2),
+                (MonsterMoveFacing::Spot([-8.0, 0.0, 0.0]), PI),
+                (MonsterMoveFacing::Target(MARK), 1.5 * PI),
+            ] {
+                for riding in [true, false] {
+                    let got = run(facing, true, riding);
+                    let off = (got - want + PI).rem_euclid(TAU) - PI;
+                    assert!(
+                        off.abs() < 1e-4,
+                        "{facing:?}, riding {riding}: {got} != {want}"
+                    );
+                }
+                assert_eq!(run(facing, false, true), KEPT, "{facing:?}, no deck");
+            }
+            assert_eq!(run(MonsterMoveFacing::None, true, true), KEPT);
+        }
+
         /// Runs one `monster_move` of `facing` at `start` on `e` (guid `MOB`); `duration_ms` 0
         /// installs no path.
         fn arrive(
             w: &mut World,
+            start: [f32; 3],
+            facing: MonsterMoveFacing,
+            duration_ms: u32,
+            smooth: bool,
+        ) {
+            arrive_on(w, None, start, facing, duration_ms, smooth);
+        }
+
+        /// [`arrive`] with the packet's `transport`.
+        fn arrive_on(
+            w: &mut World,
+            transport: Option<u64>,
             start: [f32; 3],
             facing: MonsterMoveFacing,
             duration_ms: u32,
@@ -3865,11 +3996,12 @@ mod tests {
                       mut remote: Query<&mut RemoteMotion>| {
                     monster_move(
                         MOB,
-                        None,
+                        transport,
                         start,
                         9,
                         vec![start, [start[0] + 10.0, start[1], start[2]]],
                         facing,
+                        false,
                         false,
                         duration_ms,
                         false,
