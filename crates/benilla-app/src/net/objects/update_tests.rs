@@ -1740,3 +1740,35 @@ fn a_units_fade_is_settled_as_it_is_shown() {
     send(world, [values(MOB, &[(FLAGS, 0x8), (BYTES_1, 0)])]);
     assert!(!at_once(world), "another flag");
 }
+
+/// The attack start a create carries finds the unit that same packet made, and the unit that
+/// comes back into view without one is no longer attacking.
+#[test]
+fn a_unit_that_streams_in_attacking_is_engaged() {
+    let mut app = client();
+    let world = app.world_mut();
+    let engaged = |world: &World| {
+        let e = world.resource::<GuidIndex>().0[&MOB];
+        world.get::<crate::creature_anim::Engaged>(e).map(|t| t.0)
+    };
+    super::super::handlers::dispatch(
+        world,
+        super::wire(vec![
+            create(MOB, EntityKind::Unit, [1.0, 2.0, 3.0]),
+            SessionEvent::AttackStart {
+                attacker: MOB,
+                victim: ME,
+            },
+        ]),
+    );
+    assert_eq!(engaged(world), Some(ME));
+    super::super::handlers::dispatch(
+        world,
+        super::wire(vec![SessionEvent::ObjectsRemoved(vec![MOB])]),
+    );
+    super::super::handlers::dispatch(
+        world,
+        super::wire(vec![create(MOB, EntityKind::Unit, [1.0, 2.0, 3.0])]),
+    );
+    assert_eq!(engaged(world), None);
+}

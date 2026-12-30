@@ -1054,3 +1054,36 @@ fn a_type_3_create_is_flagged_spawned_ahead_of_it() {
     );
     assert_eq!(spawned(&body(2)), [&first, "create 0x2a"]);
 }
+
+/// Update flag 0x04 names whom the unit is auto-attacking: an attack start right behind its create,
+/// in the pass that writes it. An empty guid is no attack, and our own create starts none.
+#[test]
+fn a_create_mid_attack_starts_the_attack_behind_it() {
+    let attacking = |guid: u64, flags: u8, target: &[u8]| {
+        let mut block = player_create(guid, flags | 0x04);
+        let at = block.len() - 1; // ahead of the mask's count
+        block.splice(at..at, target.iter().copied());
+        block
+    };
+    let shapes = |block: Vec<u8>| {
+        let mut body = hx("0100000001");
+        body.extend_from_slice(&block);
+        update_shapes(&body)
+    };
+    for guid in [FIRST_SIX, 0x2A] {
+        let shapes = shapes(attacking(guid, 0x70, &[0x01, 0x63]));
+        let create = shapes
+            .iter()
+            .position(|s| *s == format!("create {guid:#x}"));
+        assert_eq!(
+            shapes[create.expect("a create") + 1],
+            format!("AttackStart {{ attacker: {guid}, victim: 99 }}")
+        );
+    }
+    let none = |shapes: Vec<String>| !shapes.iter().any(|s| s.starts_with("AttackStart"));
+    assert!(none(shapes(attacking(0x2A, 0x70, &[0x00]))), "nobody");
+    assert!(
+        none(shapes(attacking(0x2A, 0x71, &[0x01, 0x63]))),
+        "ourselves"
+    );
+}

@@ -1210,6 +1210,16 @@ fn decode_objects(first_pass: bool, objects: Vec<Object>) -> Vec<SessionEvent> {
                     .active_player
                     .then_some(SessionEvent::ActivePlayerCreate(guid));
                 let spawned = spawned.then_some(SessionEvent::SpawnedCreate(guid));
+                // A unit that streams in mid-fight had its `SMSG_ATTACKSTART` out of our sight: the
+                // block names its target instead, applied once the unit exists. Not our own, whose
+                // attack start would also signal `PLAYER_ENTER_COMBAT`.
+                let attack = movement
+                    .attack_target
+                    .filter(|_| !movement.active_player)
+                    .map(|victim| SessionEvent::AttackStart {
+                        attacker: guid,
+                        victim,
+                    });
                 let Some(create) = create_event(guid, object_type, movement, mask) else {
                     continue;
                 };
@@ -1221,11 +1231,13 @@ fn decode_objects(first_pass: bool, objects: Vec<Object>) -> Vec<SessionEvent> {
                     if first_pass {
                         first.extend(active.into_iter().chain(spawned));
                         first.push(create);
+                        first.extend(attack);
                     }
                     second.push(SessionEvent::ObjectNotify { guid, block });
                 } else {
                     second.extend(active.into_iter().chain(spawned));
                     second.push(create);
+                    second.extend(attack);
                 }
             }
         }

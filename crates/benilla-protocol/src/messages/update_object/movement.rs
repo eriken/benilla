@@ -117,6 +117,8 @@ pub struct MovementBlock {
     /// Flag `0x01`: the receiver's own player, which only a create of a new object acts on
     /// (`0x466237`).
     pub active_player: bool,
+    /// Flag `0x04`: whom the unit is auto-attacking as it streams in; `None` when unset or empty.
+    pub attack_target: Option<u64>,
 }
 
 impl MovementBlock {
@@ -127,6 +129,7 @@ impl MovementBlock {
         let mut speeds = None;
         let mut transport = None;
         let mut transport_progress = None;
+        let mut attack_target = None;
         let mut spline = None;
 
         if update_flag & UPDATE_FLAG_LIVING != 0 {
@@ -227,7 +230,7 @@ impl MovementBlock {
             let _ = read_u32_le(r)?;
         }
         if update_flag & UPDATE_FLAG_MELEE_ATTACKING != 0 {
-            let _ = read_packed_guid(r)?;
+            attack_target = Some(read_packed_guid(r)?).filter(|&guid| guid != 0);
         }
         if update_flag & UPDATE_FLAG_TRANSPORT != 0 {
             transport_progress = Some(read_u32_le(r)?);
@@ -241,6 +244,7 @@ impl MovementBlock {
             transport,
             spline,
             active_player: update_flag & UPDATE_FLAG_SELF != 0,
+            attack_target,
         })
     }
 }
